@@ -7,6 +7,19 @@ import com.rdev.rrepodocs.domain.model.RepoTreeNode
 import com.rdev.rrepodocs.domain.model.RepositoryRef
 import com.rdev.rrepodocs.domain.model.UserSession
 
+/** One path move applied in a single commit. */
+data class DocumentMove(
+    val sourcePath: DocumentPath,
+    val destinationPath: DocumentPath,
+)
+
+/** A moved document whose blob was reused, so its content did not change. */
+data class MovedDocument(
+    val sourcePath: DocumentPath,
+    val destinationPath: DocumentPath,
+    val blobSha: String?,
+)
+
 interface GitHubRepositoryService {
     suspend fun loadAccessibleRepositories(session: UserSession): Result<List<RepositoryRef>>
     suspend fun loadRepositoryTree(
@@ -63,4 +76,10 @@ interface GitHubRepositoryService {
         destinationPath: DocumentPath,
         commitMessage: String,
     ): Result<MarkdownDocument>
+    suspend fun moveMarkdownDocuments(
+        session: UserSession,
+        repository: RepositoryRef,
+        moves: List<DocumentMove>,
+        commitMessage: String,
+    ): Result<List<MovedDocument>>
 }

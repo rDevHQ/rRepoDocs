@@ -15,6 +15,8 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -28,6 +30,7 @@ class GitHubRepositoryServiceImpl(
 ) : GitHubRepositoryService {
     private val mockMarkdownContentOverrides = mutableMapOf<String, String>()
     private val mockRemovedPaths = mutableSetOf<String>()
+    private val defaultBranchResolver = DefaultBranchResolver()
 
     override suspend fun loadAccessibleRepositories(session: UserSession): Result<List<RepositoryRef>> {
         if (session.accessToken.startsWith("mock-")) {
@@ -52,7 +55,7 @@ class GitHubRepositoryServiceImpl(
             return Result.success(mockTree())
         }
 
-        return loadDefaultBranch(session, repository).fold(
+        return resolveDefaultBranch(session, repository).fold(
             onSuccess = { defaultBranch ->
                 gitHubApiClient.getRepositoryTree(
                     accessToken = session.accessToken,
@@ -87,7 +90,7 @@ class GitHubRepositoryServiceImpl(
             )
         }
 
-        return loadDefaultBranch(session, repository).fold(
+        return resolveDefaultBranch(session, repository).fold(
             onSuccess = { defaultBranch ->
                 gitHubApiClient.getRepositoryContent(
                     accessToken = session.accessToken,
@@ -283,39 +286,22 @@ class GitHubRepositoryServiceImpl(
             return Result.success(Unit)
         }
 
-        val defaultBranch = loadDefaultBranch(session, repository).getOrElse { error ->
+        val snapshot = resolveBranchSnapshot(session, repository).getOrElse { error ->
             return Result.failure(error)
         }
-
-        normalizedPaths.forEach { path ->
-            val sha = gitHubApiClient.getRepositoryContent(
-                accessToken = session.accessToken,
-                ownerLogin = repository.ownerLogin,
-                repositoryName = repository.name,
-                path = path,
-                reference = defaultBranch,
-            ).fold(
-                onSuccess = { body -> parseContentSha(body).getOrElse { return Result.failure(it) } },
-                onFailure = { error -> return Result.failure(error) },
-            )
-
-            val payload = buildJsonObject {
-                put("message", commitMessage)
-                put("sha", sha)
-            }.toString()
-
-            gitHubApiClient.deleteRepositoryContent(
-                accessToken = session.accessToken,
-                ownerLogin = repository.ownerLogin,
-                repositoryName = repository.name,
-                path = path,
-                payload = payload,
-            ).onFailure { error ->
-                return Result.failure(error)
-            }
+        val removals = normalizedPaths.filter { path -> snapshot.entries.containsKey(path) }
+        if (removals.isEmpty()) {
+            return Result.success(Unit)
         }
 
-        return Result.success(Unit)
+        return commitTreeChanges(
+            session = session,
+            repository = repository,
+            snapshot = snapshot,
+            additions = emptyList(),
+            removals = removals,
+            commitMessage = commitMessage,
+        ).map { Unit }
     }
 
     override suspend fun renameMarkdownDocument(
@@ -349,57 +335,20 @@ class GitHubRepositoryServiceImpl(
             )
         }
 
-        val sourceSha = document.sha
-            ?: return Result.failure(
-                GitHubApiException("Cannot rename ${document.path.value}: missing file SHA.")
+        return moveDocumentsInternal(
+            session = session,
+            repository = repository,
+            moves = listOf(DocumentMove(document.path, newPath)),
+            commitMessage = commitMessage,
+            fallbackBlobShas = document.sha?.let { mapOf(document.path.value to it) }.orEmpty(),
+        ).map { movedDocuments ->
+            val moved = movedDocuments.first()
+            MarkdownDocument(
+                path = moved.destinationPath,
+                content = normalizedContent,
+                sha = moved.blobSha,
             )
-
-        val createPayload = buildJsonObject {
-            put("message", commitMessage)
-            put("content", encodeBase64(normalizedContent))
-        }.toString()
-
-        return gitHubApiClient.updateRepositoryContent(
-            accessToken = session.accessToken,
-            ownerLogin = repository.ownerLogin,
-            repositoryName = repository.name,
-            path = newPath.value,
-            payload = createPayload,
-        ).fold(
-            onSuccess = { createBody ->
-                parseCreatedDocument(
-                    rawJson = createBody,
-                    path = newPath,
-                    normalizedContent = normalizedContent,
-                ).fold(
-                    onSuccess = { renamedDocument ->
-                        val deletePayload = buildJsonObject {
-                            put("message", commitMessage)
-                            put("sha", sourceSha)
-                        }.toString()
-                        gitHubApiClient.deleteRepositoryContent(
-                            accessToken = session.accessToken,
-                            ownerLogin = repository.ownerLogin,
-                            repositoryName = repository.name,
-                            path = document.path.value,
-                            payload = deletePayload,
-                        ).fold(
-                            onSuccess = { Result.success(renamedDocument) },
-                            onFailure = { error ->
-                                Result.failure(
-                                    GitHubApiException(
-                                        message = "Renamed to ${newPath.value}, but failed deleting ${document.path.value}.",
-                                        cause = error,
-                                    )
-                                )
-                            },
-                        )
-                    },
-                    onFailure = { error -> Result.failure(error) },
-                )
-            },
-            onFailure = { error -> Result.failure(error) },
-        )
+        }
     }
 
     override suspend fun moveMarkdownDocument(
@@ -418,20 +367,224 @@ class GitHubRepositoryServiceImpl(
         )
     }
 
-    private suspend fun loadDefaultBranch(
+    override suspend fun moveMarkdownDocuments(
+        session: UserSession,
+        repository: RepositoryRef,
+        moves: List<DocumentMove>,
+        commitMessage: String,
+    ): Result<List<MovedDocument>> {
+        if (repository.source == RepositorySource.LocalFolder) {
+            return moveLocalDocuments(session, repository, moves)
+        }
+        val normalizedMoves = moves
+            .map { move ->
+                DocumentMove(
+                    sourcePath = DocumentPath(move.sourcePath.value.trim().trim('/')),
+                    destinationPath = DocumentPath(move.destinationPath.value.trim().trim('/')),
+                )
+            }
+            .filter { move -> move.sourcePath.value.isNotBlank() && move.destinationPath.value.isNotBlank() }
+            .distinct()
+        if (normalizedMoves.isEmpty()) {
+            return Result.failure(GitHubApiException("Select at least one file to move."))
+        }
+
+        if (session.accessToken.startsWith("mock-")) {
+            val moved = normalizedMoves.map { move ->
+                val content = mockMarkdownContentOverrides.remove(move.sourcePath.value)
+                    ?: mockDocumentContent(move.sourcePath.value)
+                mockRemovedPaths += move.sourcePath.value
+                mockRemovedPaths -= move.destinationPath.value
+                mockMarkdownContentOverrides[move.destinationPath.value] = content
+                MovedDocument(
+                    sourcePath = move.sourcePath,
+                    destinationPath = move.destinationPath,
+                    blobSha = "mock-sha-${move.destinationPath.value.hashCode()}-${content.hashCode()}",
+                )
+            }
+            return Result.success(moved)
+        }
+
+        return moveDocumentsInternal(
+            session = session,
+            repository = repository,
+            moves = normalizedMoves,
+            commitMessage = commitMessage,
+            fallbackBlobShas = emptyMap(),
+        )
+    }
+
+    private suspend fun moveLocalDocuments(
+        session: UserSession,
+        repository: RepositoryRef,
+        moves: List<DocumentMove>,
+    ): Result<List<MovedDocument>> {
+        val moved = mutableListOf<MovedDocument>()
+        moves.forEach { move ->
+            val document = localFolderRepositoryService
+                .loadDocument(repository, move.sourcePath)
+                .getOrElse { error -> return Result.failure(error) }
+            localFolderRepositoryService
+                .moveDocument(repository, document, move.destinationPath)
+                .onFailure { error -> return Result.failure(error) }
+            moved += MovedDocument(
+                sourcePath = move.sourcePath,
+                destinationPath = move.destinationPath,
+                blobSha = document.sha,
+            )
+        }
+        return Result.success(moved)
+    }
+
+    private suspend fun moveDocumentsInternal(
+        session: UserSession,
+        repository: RepositoryRef,
+        moves: List<DocumentMove>,
+        commitMessage: String,
+        fallbackBlobShas: Map<String, String>,
+    ): Result<List<MovedDocument>> {
+        val snapshot = resolveBranchSnapshot(session, repository).getOrElse { error ->
+            return Result.failure(error)
+        }
+        val plan = planMoveEntries(snapshot.entries, moves, fallbackBlobShas).getOrElse { error ->
+            return Result.failure(error)
+        }
+
+        return commitTreeChanges(
+            session = session,
+            repository = repository,
+            snapshot = snapshot,
+            additions = plan.additions,
+            removals = plan.removals,
+            commitMessage = commitMessage,
+        ).map { plan.movedDocuments }
+    }
+
+    private suspend fun commitTreeChanges(
+        session: UserSession,
+        repository: RepositoryRef,
+        snapshot: BranchSnapshot,
+        additions: List<GitTreeEntry>,
+        removals: List<String>,
+        commitMessage: String,
+    ): Result<String> {
+        val treePayload = buildAtomicTreePayload(
+            baseTreeSha = snapshot.treeSha,
+            additions = additions,
+            removals = removals,
+        )
+        val newTreeSha = gitHubApiClient.createGitTree(
+            accessToken = session.accessToken,
+            ownerLogin = repository.ownerLogin,
+            repositoryName = repository.name,
+            payload = treePayload,
+        ).fold(
+            onSuccess = { body -> parseGitTreeSha(body).getOrElse { return Result.failure(it) } },
+            onFailure = { error -> return Result.failure(error) },
+        )
+
+        val commitPayload = buildJsonObject {
+            put("message", commitMessage)
+            put("tree", buildJsonObject { put("sha", newTreeSha) })
+            put("parents", buildJsonArray { add(JsonPrimitive(snapshot.headSha)) })
+        }.toString()
+        val newCommitSha = gitHubApiClient.createGitCommit(
+            accessToken = session.accessToken,
+            ownerLogin = repository.ownerLogin,
+            repositoryName = repository.name,
+            payload = commitPayload,
+        ).fold(
+            onSuccess = { body -> parseCommitSha(body).getOrElse { return Result.failure(it) } },
+            onFailure = { error -> return Result.failure(error) },
+        )
+
+        val refPayload = buildJsonObject {
+            put("sha", newCommitSha)
+            put("force", false)
+        }.toString()
+        return gitHubApiClient.updateGitReference(
+            accessToken = session.accessToken,
+            ownerLogin = repository.ownerLogin,
+            repositoryName = repository.name,
+            branch = snapshot.branch,
+            payload = refPayload,
+        ).fold(
+            onSuccess = { Result.success(newCommitSha) },
+            onFailure = { error ->
+                Result.failure(
+                    GitHubApiException(
+                        message = "Created commit ${newCommitSha.take(7)} but could not update " +
+                            "branch ${snapshot.branch}. Reload the repository and retry.",
+                        statusCode = (error as? GitHubApiException)?.statusCode,
+                        apiMessage = (error as? GitHubApiException)?.apiMessage,
+                        rateLimitResetEpochSeconds = (error as? GitHubApiException)?.rateLimitResetEpochSeconds,
+                        cause = error,
+                    )
+                )
+            },
+        )
+    }
+
+    private suspend fun resolveDefaultBranch(
         session: UserSession,
         repository: RepositoryRef,
     ): Result<String> {
-        return gitHubApiClient
-            .getRepositoryDetails(
-                accessToken = session.accessToken,
-                ownerLogin = repository.ownerLogin,
-                repositoryName = repository.name,
+        return defaultBranchResolver.resolve(repository) {
+            gitHubApiClient
+                .getRepositoryDetails(
+                    accessToken = session.accessToken,
+                    ownerLogin = repository.ownerLogin,
+                    repositoryName = repository.name,
+                )
+                .fold(
+                    onSuccess = { body -> parseDefaultBranch(body) },
+                    onFailure = { error -> Result.failure(error) },
+                )
+        }
+    }
+
+    private suspend fun resolveBranchSnapshot(
+        session: UserSession,
+        repository: RepositoryRef,
+    ): Result<BranchSnapshot> {
+        val branch = resolveDefaultBranch(session, repository).getOrElse { error ->
+            return Result.failure(error)
+        }
+        val headSha = gitHubApiClient.getGitReference(
+            accessToken = session.accessToken,
+            ownerLogin = repository.ownerLogin,
+            repositoryName = repository.name,
+            branch = branch,
+        ).fold(
+            onSuccess = { body -> parseGitReferenceSha(body).getOrElse { return Result.failure(it) } },
+            onFailure = { error -> return Result.failure(error) },
+        )
+        val treeSha = gitHubApiClient.getGitCommit(
+            accessToken = session.accessToken,
+            ownerLogin = repository.ownerLogin,
+            repositoryName = repository.name,
+            commitSha = headSha,
+        ).fold(
+            onSuccess = { body -> parseGitCommitTreeSha(body).getOrElse { return Result.failure(it) } },
+            onFailure = { error -> return Result.failure(error) },
+        )
+        val entries = gitHubApiClient.getGitTree(
+            accessToken = session.accessToken,
+            ownerLogin = repository.ownerLogin,
+            repositoryName = repository.name,
+            treeSha = treeSha,
+        ).fold(
+            onSuccess = { body -> parseGitTreeEntries(body).getOrElse { return Result.failure(it) } },
+            onFailure = { error -> return Result.failure(error) },
+        )
+        return Result.success(
+            BranchSnapshot(
+                branch = branch,
+                headSha = headSha,
+                treeSha = treeSha,
+                entries = entries,
             )
-            .fold(
-                onSuccess = { body -> parseDefaultBranch(body) },
-                onFailure = { error -> Result.failure(error) },
-            )
+        )
     }
 
     private fun parseRepositories(rawJson: String): Result<List<RepositoryRef>> {
@@ -456,12 +609,114 @@ class GitHubRepositoryServiceImpl(
             val defaultBranch = Json.parseToJsonElement(rawJson)
                 .jsonObject
                 .string("default_branch")
-                ?: "main"
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: return Result.failure(
+                    GitHubApiException("GitHub did not return a default branch for this repository.")
+                )
             Result.success(defaultBranch)
         } catch (error: Throwable) {
             Result.failure(
                 GitHubApiException(
                     message = "Could not parse repository details from GitHub",
+                    cause = error,
+                )
+            )
+        }
+    }
+
+    private fun parseGitReferenceSha(rawJson: String): Result<String> {
+        return try {
+            val sha = Json.parseToJsonElement(rawJson)
+                .jsonObject
+                .objectField("object")
+                ?.string("sha")
+                ?: return Result.failure(
+                    GitHubApiException("GitHub did not return the branch head commit.")
+                )
+            Result.success(sha)
+        } catch (error: Throwable) {
+            Result.failure(
+                GitHubApiException(
+                    message = "Could not parse the branch reference from GitHub",
+                    cause = error,
+                )
+            )
+        }
+    }
+
+    private fun parseGitCommitTreeSha(rawJson: String): Result<String> {
+        return try {
+            val sha = Json.parseToJsonElement(rawJson)
+                .jsonObject
+                .objectField("tree")
+                ?.string("sha")
+                ?: return Result.failure(
+                    GitHubApiException("GitHub did not return the branch tree.")
+                )
+            Result.success(sha)
+        } catch (error: Throwable) {
+            Result.failure(
+                GitHubApiException(
+                    message = "Could not parse the branch commit from GitHub",
+                    cause = error,
+                )
+            )
+        }
+    }
+
+    private fun parseGitTreeEntries(rawJson: String): Result<Map<String, GitTreeEntry>> {
+        return try {
+            val response = Json.parseToJsonElement(rawJson).jsonObject
+            if (response.boolean("truncated") == true) {
+                return Result.failure(
+                    GitHubApiException(
+                        "GitHub returned a truncated repository tree. Reload the repository and retry."
+                    )
+                )
+            }
+            val entries = response.array("tree")
+                .orEmpty()
+                .mapNotNull { element ->
+                    val entry = element as? JsonObject ?: return@mapNotNull null
+                    val path = entry.string("path") ?: return@mapNotNull null
+                    val sha = entry.string("sha") ?: return@mapNotNull null
+                    GitTreeEntry(
+                        path = path,
+                        mode = entry.string("mode") ?: "100644",
+                        type = entry.string("type") ?: "blob",
+                        sha = sha,
+                    )
+                }
+                .associateBy { entry -> entry.path }
+            Result.success(entries)
+        } catch (error: Throwable) {
+            Result.failure(
+                GitHubApiException(
+                    message = "Could not parse the repository tree from GitHub",
+                    cause = error,
+                )
+            )
+        }
+    }
+
+    private fun parseGitTreeSha(rawJson: String): Result<String> {
+        return parseShaField(rawJson, "GitHub did not return the created tree.")
+    }
+
+    private fun parseCommitSha(rawJson: String): Result<String> {
+        return parseShaField(rawJson, "GitHub did not return the created commit.")
+    }
+
+    private fun parseShaField(rawJson: String, missingMessage: String): Result<String> {
+        return try {
+            val sha = Json.parseToJsonElement(rawJson).jsonObject.string("sha")
+                ?: return Result.failure(GitHubApiException(missingMessage))
+            Result.success(sha)
+        } catch (error: Throwable) {
+            Result.failure(
+                GitHubApiException(
+                    message = missingMessage,
                     cause = error,
                 )
             )
@@ -524,22 +779,6 @@ class GitHubRepositoryServiceImpl(
             Result.failure(
                 GitHubApiException(
                     message = "Could not parse markdown document from GitHub",
-                    cause = error,
-                )
-            )
-        }
-    }
-
-    private fun parseContentSha(rawJson: String): Result<String> {
-        return try {
-            val contentObject = Json.parseToJsonElement(rawJson).jsonObject
-            val sha = contentObject.string("sha")
-                ?: return Result.failure(GitHubApiException("GitHub did not return a file SHA."))
-            Result.success(sha)
-        } catch (error: Throwable) {
-            Result.failure(
-                GitHubApiException(
-                    message = "Could not parse file SHA from GitHub",
                     cause = error,
                 )
             )
@@ -977,3 +1216,161 @@ class GitHubRepositoryServiceImpl(
         )
     }
 }
+
+/** A blob or tree entry from the branch's recursive tree. */
+internal data class GitTreeEntry(
+    val path: String,
+    val mode: String,
+    val type: String,
+    val sha: String,
+)
+
+internal data class BranchSnapshot(
+    val branch: String,
+    val headSha: String,
+    val treeSha: String,
+    val entries: Map<String, GitTreeEntry>,
+)
+
+internal data class MovePlan(
+    val additions: List<GitTreeEntry>,
+    val removals: List<String>,
+    val movedDocuments: List<MovedDocument>,
+)
+
+/**
+ * Resolves the branch used for reads and atomic writes. Repositories already carry a
+ * usable default branch from the repository list, so we only fall back to the details
+ * endpoint (once per repository id) when it is blank or `HEAD`.
+ */
+internal class DefaultBranchResolver {
+    private val cachedBranches = mutableMapOf<Long, String>()
+
+    suspend fun resolve(
+        repository: RepositoryRef,
+        lookupFallback: suspend () -> Result<String>,
+    ): Result<String> {
+        val declared = repository.defaultBranch.trim()
+        if (declared.isNotEmpty() && !declared.equals("HEAD", ignoreCase = true)) {
+            return Result.success(declared)
+        }
+
+        cachedBranches[repository.id]?.let { cached ->
+            return Result.success(cached)
+        }
+
+        return lookupFallback().onSuccess { branch ->
+            val normalized = branch.trim()
+            if (normalized.isNotEmpty()) {
+                cachedBranches[repository.id] = normalized
+            }
+        }
+    }
+}
+
+/**
+ * Validates moves against the branch tree and builds the additions/removals for one
+ * atomic tree update. Moved blobs keep their original SHA; nothing is re-uploaded.
+ */
+internal fun planMoveEntries(
+    entries: Map<String, GitTreeEntry>,
+    moves: List<DocumentMove>,
+    fallbackBlobShas: Map<String, String> = emptyMap(),
+): Result<MovePlan> {
+    val additions = mutableListOf<GitTreeEntry>()
+    val removals = mutableListOf<String>()
+    val destinations = mutableSetOf<String>()
+    val movedDocuments = mutableListOf<MovedDocument>()
+
+    moves.forEach { move ->
+        val source = move.sourcePath.value
+        val destination = move.destinationPath.value
+        if (source.isBlank() || destination.isBlank()) {
+            return Result.failure(GitHubApiException("Move source and target are required."))
+        }
+        if (source == destination) {
+            return Result.failure(
+                GitHubApiException("Move target matches current path: $source")
+            )
+        }
+        if (source in removals) {
+            return Result.failure(GitHubApiException("Duplicate move source: $source"))
+        }
+        if (!destinations.add(destination)) {
+            return Result.failure(
+                GitHubApiException("Two files cannot move to the same path: $destination")
+            )
+        }
+        if (entries.containsKey(destination)) {
+            return Result.failure(
+                GitHubApiException("A file already exists at $destination.")
+            )
+        }
+
+        val sourceEntry = entries[source]
+        if (sourceEntry != null && sourceEntry.type != "blob") {
+            return Result.failure(GitHubApiException("Only files can be moved: $source"))
+        }
+        val blobSha = sourceEntry?.sha ?: fallbackBlobShas[source]
+            ?: return Result.failure(
+                GitHubApiException("Could not find $source in the branch tree. Reload and retry.")
+            )
+
+        additions += GitTreeEntry(
+            path = destination,
+            mode = sourceEntry?.mode ?: "100644",
+            type = "blob",
+            sha = blobSha,
+        )
+        removals += source
+        movedDocuments += MovedDocument(
+            sourcePath = move.sourcePath,
+            destinationPath = move.destinationPath,
+            blobSha = blobSha,
+        )
+    }
+
+    return Result.success(
+        MovePlan(
+            additions = additions,
+            removals = removals,
+            movedDocuments = movedDocuments,
+        )
+    )
+}
+
+/**
+ * Builds the single tree payload used for atomic moves and deletes. Additions reuse
+ * existing blob SHAs; removals set `sha` to null while the base tree supplies the rest.
+ */
+internal fun buildAtomicTreePayload(
+    baseTreeSha: String,
+    additions: List<GitTreeEntry>,
+    removals: List<String>,
+): String {
+    val tree = buildJsonArray {
+        additions.forEach { entry ->
+            add(
+                buildJsonObject {
+                    put("path", entry.path)
+                    put("mode", entry.mode.ifBlank { "100644" })
+                    put("type", entry.type.ifBlank { "blob" })
+                    put("sha", entry.sha)
+                }
+            )
+        }
+        removals.distinct().forEach { path ->
+            add(
+                buildJsonObject {
+                    put("path", path)
+                    put("sha", JsonNull)
+                }
+            )
+        }
+    }
+    return buildJsonObject {
+        put("base_tree", baseTreeSha)
+        put("tree", tree)
+    }.toString()
+}
+

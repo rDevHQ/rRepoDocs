@@ -14,6 +14,9 @@ import androidx.compose.material3.TextButton
 import com.rdev.rrepodocs.data.auth.GitHubDeviceFlowService
 import com.rdev.rrepodocs.data.auth.GitHubTokenAuthRepository
 import com.rdev.rrepodocs.data.github.GitHubApiClient
+import com.rdev.rrepodocs.data.github.GitHubApiException
+import com.rdev.rrepodocs.data.github.actionableMessage
+import com.rdev.rrepodocs.data.repository.DocumentMove
 import com.rdev.rrepodocs.data.repository.GitHubRepositoryServiceImpl
 import com.rdev.rrepodocs.data.repository.provideLocalFolderRepositoryService
 import com.rdev.rrepodocs.data.share.ShareWorkerService
@@ -26,7 +29,7 @@ import com.rdev.rrepodocs.domain.usecase.LoadDocumentHistoryUseCase
 import com.rdev.rrepodocs.domain.usecase.LoadDocumentSharesUseCase
 import com.rdev.rrepodocs.domain.usecase.LoadRepoTreeUseCase
 import com.rdev.rrepodocs.domain.usecase.LoadRepositoriesUseCase
-import com.rdev.rrepodocs.domain.usecase.MoveDocumentUseCase
+import com.rdev.rrepodocs.domain.usecase.MoveDocumentsUseCase
 import com.rdev.rrepodocs.domain.usecase.OpenDocumentUseCase
 import com.rdev.rrepodocs.domain.usecase.RenameDocumentUseCase
 import com.rdev.rrepodocs.domain.usecase.RevokeShareUseCase
@@ -67,7 +70,7 @@ fun AppRoot() {
     val createFolderUseCase = remember { CreateFolderUseCase(gitHubRepositoryService) }
     val deleteRepositoryItemsUseCase = remember { DeleteRepositoryItemsUseCase(gitHubRepositoryService) }
     val renameDocumentUseCase = remember { RenameDocumentUseCase(gitHubRepositoryService) }
-    val moveDocumentUseCase = remember { MoveDocumentUseCase(gitHubRepositoryService) }
+    val moveDocumentsUseCase = remember { MoveDocumentsUseCase(gitHubRepositoryService) }
     val shareDocumentUseCase = remember { ShareDocumentUseCase(shareService) }
     val revokeShareUseCase = remember { RevokeShareUseCase(shareService) }
     val loadDocumentSharesUseCase = remember { LoadDocumentSharesUseCase(shareService) }
@@ -547,45 +550,68 @@ fun AppRoot() {
         }
 
         appViewModel.beginDocumentMove()
-        var lastMovedDocument: com.rdev.rrepodocs.domain.model.MarkdownDocument? = null
-        movePairs.forEach { (sourcePath, destinationPath) ->
-            val documentToMove = if (activeDocument?.path?.value == sourcePath) {
-                activeDocument
-            } else {
-                openDocumentUseCase(
-                    session = session,
-                    repository = repository,
-                    path = DocumentPath(sourcePath),
-                ).getOrElse { error ->
-                    appViewModel.onDocumentMoveFailed(
-                        userFacingErrorMessage(
-                            error = error,
-                            fallback = "Unable to load the Markdown file before moving.",
-                        )
-                    )
-                    return@LaunchedEffect
-                }
-            }
-            moveDocumentUseCase(
-                session = session,
-                repository = repository,
-                document = documentToMove,
+        val moves = movePairs.map { (sourcePath, destinationPath) ->
+            DocumentMove(
+                sourcePath = DocumentPath(sourcePath),
                 destinationPath = DocumentPath(destinationPath),
-                commitMessage = commitMessage,
-            ).fold(
-                onSuccess = { movedDocument -> lastMovedDocument = movedDocument },
-                onFailure = { error ->
-                    appViewModel.onDocumentMoveFailed(
-                        userFacingErrorMessage(
-                            error = error,
-                            fallback = "Unable to move the Markdown file.",
-                        )
-                    )
-                    return@LaunchedEffect
-                },
             )
         }
-        lastMovedDocument?.let(appViewModel::onDocumentMoved)
+        moveDocumentsUseCase(
+            session = session,
+            repository = repository,
+            moves = moves,
+            commitMessage = commitMessage,
+        ).fold(
+            onSuccess = { movedDocuments ->
+                val activePath = activeDocument?.path?.value
+                val activeMove = movedDocuments.firstOrNull { moved ->
+                    moved.sourcePath.value == activePath
+                }
+                val documentForState = when {
+                    activeMove != null && activeDocument != null -> {
+                        activeDocument.copy(
+                            path = activeMove.destinationPath,
+                            sha = activeMove.blobSha,
+                        )
+                    }
+                    activeDocument != null -> {
+                        // The open document was not part of this move; keep it and
+                        // report the batch result without pretending it moved.
+                        appViewModel.onDocumentsMoved(movedDocuments.size)
+                        return@LaunchedEffect
+                    }
+                    else -> {
+                        val fallback = movedDocuments.lastOrNull()
+                        if (fallback == null) {
+                            appViewModel.onDocumentMoveFailed("Unable to move the selected files.")
+                            return@LaunchedEffect
+                        }
+                        openDocumentUseCase(
+                            session = session,
+                            repository = repository,
+                            path = fallback.destinationPath,
+                        ).getOrElse { error ->
+                            appViewModel.onDocumentMoveFailed(
+                                userFacingErrorMessage(
+                                    error = error,
+                                    fallback = "Files moved, but the moved file could not be opened.",
+                                )
+                            )
+                            return@LaunchedEffect
+                        }
+                    }
+                }
+                appViewModel.onDocumentMoved(documentForState)
+            },
+            onFailure = { error ->
+                appViewModel.onDocumentMoveFailed(
+                    userFacingErrorMessage(
+                        error = error,
+                        fallback = "Unable to move the Markdown files.",
+                    )
+                )
+            },
+        )
     }
 
     LaunchedEffect(
@@ -1188,6 +1214,10 @@ private fun userFacingErrorMessage(
     error: Throwable,
     fallback: String,
 ): String {
+    if (error is GitHubApiException) {
+        error.actionableMessage()?.let { actionable -> return actionable }
+    }
+
     val message = error.message?.trim().orEmpty()
     if (message.isBlank()) return fallback
 
