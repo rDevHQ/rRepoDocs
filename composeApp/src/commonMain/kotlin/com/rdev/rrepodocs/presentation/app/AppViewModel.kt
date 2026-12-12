@@ -1552,6 +1552,23 @@ class AppViewModel {
         )
     }
 
+    fun onDocumentsMoved(movedCount: Int) {
+        uiState = uiState.copy(
+            saveError = null,
+            saveSuccess = "Moved $movedCount file${if (movedCount == 1) "" else "s"}",
+            moveDialogVisible = false,
+            moveRequestSourcePath = null,
+            moveRequestPath = null,
+            moveRequestPaths = emptyList(),
+            moveRequestCommitMessage = "",
+            moveInProgress = false,
+            moveError = null,
+            repoTreeRoots = emptyList(),
+            repoTreeError = null,
+            repoTreeLoadNonce = uiState.repoTreeLoadNonce + 1,
+        )
+    }
+
     fun onDocumentMoveFailed(message: String) {
         uiState = uiState.copy(
             moveInProgress = false,

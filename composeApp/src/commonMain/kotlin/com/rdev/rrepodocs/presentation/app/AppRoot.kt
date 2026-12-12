@@ -574,7 +574,12 @@ fun AppRoot() {
                             sha = activeMove.blobSha,
                         )
                     }
-                    activeDocument != null -> activeDocument
+                    activeDocument != null -> {
+                        // The open document was not part of this move; keep it and
+                        // report the batch result without pretending it moved.
+                        appViewModel.onDocumentsMoved(movedDocuments.size)
+                        return@LaunchedEffect
+                    }
                     else -> {
                         val fallback = movedDocuments.lastOrNull()
                         if (fallback == null) {
