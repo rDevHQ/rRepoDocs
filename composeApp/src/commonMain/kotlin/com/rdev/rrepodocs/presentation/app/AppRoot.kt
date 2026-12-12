@@ -91,6 +91,8 @@ fun AppRoot() {
                 }
             }
 
+            WorkspaceExitReason.SelectRepository -> Unit
+
             WorkspaceExitReason.AddAccount -> appViewModel.signOut()
 
             WorkspaceExitReason.SignOut -> {
@@ -218,7 +220,13 @@ fun AppRoot() {
         }
         DesktopMenuBridge.onOpenLocalFolder = {
             coroutineScope.launch {
-                pickLocalMarkdownFolder()?.let(appViewModel::selectRepository)
+                val localRepository = pickLocalMarkdownFolder() ?: return@launch
+                appViewModel.requestWorkspaceExit(
+                    PendingWorkspaceExit(
+                        reason = WorkspaceExitReason.SelectRepository,
+                        repository = localRepository,
+                    )
+                )?.let(::executeWorkspaceExit)
             }
         }
         DesktopMenuBridge.onSwitchAccount = { userId ->

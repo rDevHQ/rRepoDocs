@@ -108,6 +108,7 @@ class AppViewModel {
             repositoriesError = null,
             repositoryLoadNonce = uiState.repositoryLoadNonce + 1,
             pendingExit = null,
+            deleteInProgress = false,
             deleteDialogVisible = false,
             pendingDeleteFilePaths = emptyList(),
             pendingDeleteTargetLabel = "",
@@ -185,6 +186,7 @@ class AppViewModel {
             repositoriesLoading = false,
             repositoriesError = null,
             pendingExit = null,
+            deleteInProgress = false,
             deleteDialogVisible = false,
             pendingDeleteFilePaths = emptyList(),
             pendingDeleteTargetLabel = "",
@@ -299,6 +301,7 @@ class AppViewModel {
             repoTreeError = null,
             repoTreeLoadNonce = uiState.repoTreeLoadNonce + 1,
             pendingExit = null,
+            deleteInProgress = false,
             deleteDialogVisible = false,
             pendingDeleteFilePaths = emptyList(),
             pendingDeleteTargetLabel = "",
@@ -352,6 +355,7 @@ class AppViewModel {
             deleteRequestPaths = emptyList(),
             deleteRequestCommitMessage = "",
             pendingExit = null,
+            deleteInProgress = false,
             deleteDialogVisible = false,
             pendingDeleteFilePaths = emptyList(),
             pendingDeleteTargetLabel = "",
@@ -391,6 +395,7 @@ class AppViewModel {
     private fun performWorkspaceExit(exit: PendingWorkspaceExit) {
         when (exit.reason) {
             WorkspaceExitReason.BackToRepositories -> openRepositoryPicker()
+            WorkspaceExitReason.SelectRepository -> exit.repository?.let(::selectRepository)
             WorkspaceExitReason.SignOut -> signOut()
             WorkspaceExitReason.SwitchAccount,
             WorkspaceExitReason.AddAccount,

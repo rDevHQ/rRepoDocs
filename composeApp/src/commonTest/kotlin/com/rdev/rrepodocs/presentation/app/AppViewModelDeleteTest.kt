@@ -4,6 +4,7 @@ import com.rdev.rrepodocs.domain.model.DocumentPath
 import com.rdev.rrepodocs.domain.model.MarkdownDocument
 import com.rdev.rrepodocs.domain.model.RepoTreeNode
 import com.rdev.rrepodocs.domain.model.RepoTreeNodeKind
+import com.rdev.rrepodocs.domain.model.RepositoryRef
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -112,6 +113,29 @@ class AppViewModelDeleteTest {
             viewModel.uiState.deleteError,
         )
         assertTrue(viewModel.uiState.deleteDialogVisible)
+    }
+
+    @Test
+    fun switchingRepositoryClearsStaleDeleteProgress() {
+        val viewModel = viewModelWithTree()
+        viewModel.requestDeleteExplorerPaths(listOf("docs"))
+        viewModel.confirmDeleteExplorerPaths()
+        viewModel.beginDeleteRepositoryItems()
+        assertTrue(viewModel.uiState.deleteInProgress)
+
+        viewModel.selectRepository(
+            RepositoryRef(
+                id = 2L,
+                name = "other",
+                fullName = "octo/other",
+                ownerLogin = "octo",
+                ownerAvatarUrl = null,
+                isPrivate = false,
+            )
+        )
+
+        assertFalse(viewModel.uiState.deleteInProgress)
+        assertFalse(viewModel.uiState.deleteDialogVisible)
     }
 
     private fun viewModelWithTree(): AppViewModel = AppViewModel().apply {

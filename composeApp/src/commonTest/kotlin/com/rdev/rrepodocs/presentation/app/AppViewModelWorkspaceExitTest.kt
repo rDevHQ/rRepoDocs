@@ -111,6 +111,43 @@ class AppViewModelWorkspaceExitTest {
     }
 
     @Test
+    fun dirtyLocalFolderSelectionIsGuarded() {
+        val viewModel = workspaceViewModel()
+        viewModel.updateDocumentContent("# Changed")
+        val target = localRepository()
+
+        val immediateExit = viewModel.requestWorkspaceExit(
+            PendingWorkspaceExit(WorkspaceExitReason.SelectRepository, repository = target)
+        )
+
+        assertNull(immediateExit)
+        assertEquals(target, viewModel.uiState.pendingExit?.repository)
+        assertEquals(AppMode.Workspace, viewModel.uiState.mode)
+
+        val confirmed = viewModel.confirmPendingWorkspaceExit()
+
+        assertEquals(target, confirmed?.repository)
+        assertEquals(target, viewModel.uiState.selectedRepository)
+        assertEquals(AppMode.Workspace, viewModel.uiState.mode)
+        assertNull(viewModel.uiState.documentEditState)
+    }
+
+    @Test
+    fun cleanLocalFolderSelectionRunsImmediately() {
+        val viewModel = workspaceViewModel()
+        val target = localRepository()
+
+        val exit = viewModel.requestWorkspaceExit(
+            PendingWorkspaceExit(WorkspaceExitReason.SelectRepository, repository = target)
+        )
+
+        assertEquals(target, exit?.repository)
+        assertEquals(target, viewModel.uiState.selectedRepository)
+        assertEquals(AppMode.Workspace, viewModel.uiState.mode)
+        assertNull(viewModel.uiState.pendingExit)
+    }
+
+    @Test
     fun cleanSwitchAccountDefersToCaller() {
         val viewModel = workspaceViewModel()
         val requested = PendingWorkspaceExit(WorkspaceExitReason.SwitchAccount, accountUserId = "user-2")
@@ -121,6 +158,15 @@ class AppViewModelWorkspaceExitTest {
         assertNull(viewModel.uiState.pendingExit)
         assertFalse(viewModel.uiState.mode == AppMode.SignedOut)
     }
+
+    private fun localRepository() = RepositoryRef(
+        id = 2L,
+        name = "notes",
+        fullName = "/tmp/notes",
+        ownerLogin = "Local folder",
+        ownerAvatarUrl = null,
+        isPrivate = true,
+    )
 
     private fun workspaceViewModel(): AppViewModel = AppViewModel().apply {
         onSignedIn(UserSession(userId = "user-1", username = "octocat", accessToken = "token-1"))

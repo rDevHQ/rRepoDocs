@@ -17,6 +17,7 @@ enum class AppMode {
 
 enum class WorkspaceExitReason {
     BackToRepositories,
+    SelectRepository,
     SwitchAccount,
     AddAccount,
     SignOut,
@@ -25,6 +26,7 @@ enum class WorkspaceExitReason {
 data class PendingWorkspaceExit(
     val reason: WorkspaceExitReason,
     val accountUserId: String? = null,
+    val repository: RepositoryRef? = null,
 )
 
 data class AppUiState(
