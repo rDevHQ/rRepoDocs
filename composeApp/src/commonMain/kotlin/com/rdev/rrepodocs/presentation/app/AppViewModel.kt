@@ -107,6 +107,11 @@ class AppViewModel {
             repositoriesLoading = false,
             repositoriesError = null,
             repositoryLoadNonce = uiState.repositoryLoadNonce + 1,
+            pendingExit = null,
+            deleteDialogVisible = false,
+            pendingDeleteFilePaths = emptyList(),
+            pendingDeleteTargetLabel = "",
+            pendingDeleteTargetIsFolder = false,
         )
     }
 
@@ -179,6 +184,11 @@ class AppViewModel {
             repoTreeError = null,
             repositoriesLoading = false,
             repositoriesError = null,
+            pendingExit = null,
+            deleteDialogVisible = false,
+            pendingDeleteFilePaths = emptyList(),
+            pendingDeleteTargetLabel = "",
+            pendingDeleteTargetIsFolder = false,
         )
     }
 
@@ -288,6 +298,11 @@ class AppViewModel {
             repoTreeLoading = false,
             repoTreeError = null,
             repoTreeLoadNonce = uiState.repoTreeLoadNonce + 1,
+            pendingExit = null,
+            deleteDialogVisible = false,
+            pendingDeleteFilePaths = emptyList(),
+            pendingDeleteTargetLabel = "",
+            pendingDeleteTargetIsFolder = false,
         )
     }
 
@@ -333,7 +348,54 @@ class AppViewModel {
             pendingShareRevokeId = null,
             shareRevokeInProgress = false,
             shareRevokeError = null,
+            deleteError = null,
+            deleteRequestPaths = emptyList(),
+            deleteRequestCommitMessage = "",
+            pendingExit = null,
+            deleteDialogVisible = false,
+            pendingDeleteFilePaths = emptyList(),
+            pendingDeleteTargetLabel = "",
+            pendingDeleteTargetIsFolder = false,
         )
+    }
+
+    /**
+     * Central guard for every way of leaving the workspace.
+     *
+     * Falls through immediately when the document is clean and returns the exit that the caller
+     * still has to perform (account switches need auth state owned by the UI). When the document is
+     * dirty the exit is staged in [AppUiState.pendingExit] and null is returned; the caller must wait
+     * for [confirmPendingWorkspaceExit].
+     */
+    fun requestWorkspaceExit(exit: PendingWorkspaceExit): PendingWorkspaceExit? {
+        if (uiState.documentEditState?.isDirty == true) {
+            uiState = uiState.copy(pendingExit = exit)
+            return null
+        }
+        performWorkspaceExit(exit)
+        return exit
+    }
+
+    fun confirmPendingWorkspaceExit(): PendingWorkspaceExit? {
+        val exit = uiState.pendingExit ?: return null
+        uiState = uiState.copy(pendingExit = null)
+        performWorkspaceExit(exit)
+        return exit
+    }
+
+    fun cancelPendingWorkspaceExit() {
+        if (uiState.pendingExit == null) return
+        uiState = uiState.copy(pendingExit = null)
+    }
+
+    private fun performWorkspaceExit(exit: PendingWorkspaceExit) {
+        when (exit.reason) {
+            WorkspaceExitReason.BackToRepositories -> openRepositoryPicker()
+            WorkspaceExitReason.SignOut -> signOut()
+            WorkspaceExitReason.SwitchAccount,
+            WorkspaceExitReason.AddAccount,
+            -> Unit
+        }
     }
 
     fun beginRepoTreeLoad() {
@@ -1346,6 +1408,28 @@ class AppViewModel {
         val filePaths = paths
             .flatMap { path -> filePathsForExplorerPath(path) }
             .distinct()
+        uiState = uiState.copy(
+            deleteDialogVisible = true,
+            pendingDeleteFilePaths = filePaths,
+            pendingDeleteTargetLabel = deleteTargetLabel(paths),
+            pendingDeleteTargetIsFolder = paths.singleOrNull()
+                ?.let { path -> findTreeNode(path, uiState.repoTreeRoots)?.kind == RepoTreeNodeKind.Folder }
+                ?: false,
+            deleteError = null,
+            saveError = null,
+            saveSuccess = null,
+        )
+    }
+
+    fun confirmDeleteExplorerPaths() {
+        if (!uiState.deleteDialogVisible || uiState.deleteInProgress) {
+            return
+        }
+        if (uiState.createInProgress || uiState.createFolderInProgress || uiState.renameInProgress || uiState.moveInProgress || uiState.saveInProgress || uiState.documentLoading) {
+            return
+        }
+
+        val filePaths = uiState.pendingDeleteFilePaths
         if (filePaths.isEmpty()) {
             uiState = uiState.copy(deleteError = "Select files or folders to delete.")
             return
@@ -1355,14 +1439,28 @@ class AppViewModel {
             return
         }
 
-        val commitMessage = defaultDeleteCommitMessage(filePaths)
         uiState = uiState.copy(
             deleteRequestPaths = filePaths,
-            deleteRequestCommitMessage = commitMessage,
+            deleteRequestCommitMessage = defaultDeleteCommitMessage(filePaths),
             deleteError = null,
             saveError = null,
             saveSuccess = null,
             deleteRequestNonce = uiState.deleteRequestNonce + 1,
+        )
+    }
+
+    fun dismissDeleteDialog() {
+        if (uiState.deleteInProgress) {
+            return
+        }
+        uiState = uiState.copy(
+            deleteDialogVisible = false,
+            pendingDeleteFilePaths = emptyList(),
+            pendingDeleteTargetLabel = "",
+            pendingDeleteTargetIsFolder = false,
+            deleteRequestPaths = emptyList(),
+            deleteRequestCommitMessage = "",
+            deleteError = null,
         )
     }
 
@@ -1389,6 +1487,10 @@ class AppViewModel {
             deleteRequestCommitMessage = "",
             deleteInProgress = false,
             deleteError = null,
+            deleteDialogVisible = false,
+            pendingDeleteFilePaths = emptyList(),
+            pendingDeleteTargetLabel = "",
+            pendingDeleteTargetIsFolder = false,
             repoTreeRoots = emptyList(),
             repoTreeError = null,
             repoTreeLoadNonce = uiState.repoTreeLoadNonce + 1,
@@ -1399,7 +1501,7 @@ class AppViewModel {
         uiState = uiState.copy(
             deleteInProgress = false,
             deleteError = message,
-            saveError = message,
+            saveError = null,
             saveSuccess = null,
         )
     }
@@ -2011,6 +2113,14 @@ class AppViewModel {
 
         walk(roots)
         return output
+    }
+
+    private fun deleteTargetLabel(paths: List<String>): String {
+        if (paths.size == 1) {
+            val path = paths.single()
+            return findTreeNode(path, uiState.repoTreeRoots)?.name ?: path.substringAfterLast('/')
+        }
+        return "${paths.size} items"
     }
 
     private fun filePathsForExplorerPath(path: String): List<String> {

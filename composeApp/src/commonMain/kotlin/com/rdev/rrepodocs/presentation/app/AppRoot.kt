@@ -8,6 +8,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import com.rdev.rrepodocs.data.auth.GitHubDeviceFlowService
 import com.rdev.rrepodocs.data.auth.GitHubTokenAuthRepository
 import com.rdev.rrepodocs.data.github.GitHubApiClient
@@ -79,6 +82,28 @@ fun AppRoot() {
     val coroutineScope = rememberCoroutineScope()
     var restoredRepositoryForSession by remember { mutableStateOf<String?>(null) }
     var showAboutDialog by remember { mutableStateOf(false) }
+
+    fun executeWorkspaceExit(exit: PendingWorkspaceExit) {
+        when (exit.reason) {
+            WorkspaceExitReason.SwitchAccount -> {
+                exit.accountUserId?.let { userId ->
+                    authViewModel.switchAccount(userId)?.let(appViewModel::onSignedIn)
+                }
+            }
+
+            WorkspaceExitReason.AddAccount -> appViewModel.signOut()
+
+            WorkspaceExitReason.SignOut -> {
+                authViewModel.loadAccounts().forEach { account ->
+                    workspacePreferencesStorage.clearLastRepositoryFullName(account.userId)
+                }
+                authViewModel.signOut()
+                appViewModel.signOut()
+            }
+
+            WorkspaceExitReason.BackToRepositories -> Unit
+        }
+    }
 
     LaunchedEffect(Unit) {
         val restoredSession = authViewModel.restoreSession()
@@ -187,27 +212,30 @@ fun AppRoot() {
         }
         DesktopMenuBridge.onShareDocument = { appViewModel.requestShowShareDialog() }
         DesktopMenuBridge.onShowSharedLinks = { appViewModel.requestShowSharedLinksDialog() }
-        DesktopMenuBridge.onSwitchRepository = { appViewModel.openRepositoryPicker() }
+        DesktopMenuBridge.onSwitchRepository = {
+            appViewModel.requestWorkspaceExit(PendingWorkspaceExit(WorkspaceExitReason.BackToRepositories))
+                ?.let(::executeWorkspaceExit)
+        }
         DesktopMenuBridge.onOpenLocalFolder = {
             coroutineScope.launch {
                 pickLocalMarkdownFolder()?.let(appViewModel::selectRepository)
             }
         }
         DesktopMenuBridge.onSwitchAccount = { userId ->
-            authViewModel.switchAccount(userId)?.let(appViewModel::onSignedIn)
+            appViewModel.requestWorkspaceExit(
+                PendingWorkspaceExit(WorkspaceExitReason.SwitchAccount, userId)
+            )?.let(::executeWorkspaceExit)
         }
         DesktopMenuBridge.onAddAccount = {
-            appViewModel.signOut()
+            appViewModel.requestWorkspaceExit(PendingWorkspaceExit(WorkspaceExitReason.AddAccount))
+                ?.let(::executeWorkspaceExit)
         }
         DesktopMenuBridge.onOpenGitHubProfile = {
             DesktopMenuBridge.githubProfileUrl?.let(::openExternalUrl)
         }
         DesktopMenuBridge.onSignOut = {
-            authViewModel.loadAccounts().forEach { account ->
-                workspacePreferencesStorage.clearLastRepositoryFullName(account.userId)
-            }
-            authViewModel.signOut()
-            appViewModel.signOut()
+            appViewModel.requestWorkspaceExit(PendingWorkspaceExit(WorkspaceExitReason.SignOut))
+                ?.let(::executeWorkspaceExit)
         }
         DesktopMenuBridge.onToggleShowNonMarkdownFiles = { appViewModel.toggleShowNonMarkdownFiles() }
         DesktopMenuBridge.onShowAbout = { showAboutDialog = true }
@@ -1014,6 +1042,12 @@ fun AppRoot() {
                     copiedMarkdownPath = appState.copiedMarkdownPath,
                     pasteInProgress = appState.pasteInProgress,
                     pasteError = appState.pasteError,
+                    deleteDialogVisible = appState.deleteDialogVisible,
+                    deleteTargetLabel = appState.pendingDeleteTargetLabel,
+                    deleteFileCount = appState.pendingDeleteFilePaths.size,
+                    deleteTargetIsFolder = appState.pendingDeleteTargetIsFolder,
+                    deleteInProgress = appState.deleteInProgress,
+                    deleteError = appState.deleteError,
                     shareDialogVisible = appState.shareDialogVisible,
                     shareExpiryOption = appState.shareExpiryOption,
                     activeShare = appState.activeShare,
@@ -1055,6 +1089,8 @@ fun AppRoot() {
                     onMoveMarkdownFileToFolder = appViewModel::requestMoveMarkdownFileToFolder,
                     onMoveMarkdownFilesToFolder = appViewModel::requestMoveMarkdownFilesToFolder,
                     onDeleteExplorerPaths = appViewModel::requestDeleteExplorerPaths,
+                    onConfirmDeleteExplorerPaths = appViewModel::confirmDeleteExplorerPaths,
+                    onDismissDeleteDialog = appViewModel::dismissDeleteDialog,
                     onCopyMarkdownFile = appViewModel::requestCopyMarkdownFile,
                     onPasteMarkdownFile = appViewModel::requestPasteMarkdownFile,
                     onStartShareDocument = appViewModel::requestShowShareDialog,
@@ -1070,25 +1106,74 @@ fun AppRoot() {
                     onRetryDocumentHistory = appViewModel::retryDocumentHistory,
                     onDiscardUnsavedAndOpenPending = appViewModel::discardUnsavedAndOpenPendingDocument,
                     onKeepEditingCurrent = appViewModel::keepEditingCurrentDocument,
-                    onBackToRepositories = appViewModel::openRepositoryPicker,
-                    onSwitchAccount = { userId ->
-                        authViewModel.switchAccount(userId)?.let(appViewModel::onSignedIn)
+                    onBackToRepositories = {
+                        appViewModel.requestWorkspaceExit(
+                            PendingWorkspaceExit(WorkspaceExitReason.BackToRepositories)
+                        )?.let(::executeWorkspaceExit)
                     },
-                    onAddAccount = appViewModel::signOut,
+                    onSwitchAccount = { userId ->
+                        appViewModel.requestWorkspaceExit(
+                            PendingWorkspaceExit(WorkspaceExitReason.SwitchAccount, userId)
+                        )?.let(::executeWorkspaceExit)
+                    },
+                    onAddAccount = {
+                        appViewModel.requestWorkspaceExit(
+                            PendingWorkspaceExit(WorkspaceExitReason.AddAccount)
+                        )?.let(::executeWorkspaceExit)
+                    },
                     onSignOut = {
-                        authViewModel.loadAccounts().forEach { account ->
-                            workspacePreferencesStorage.clearLastRepositoryFullName(account.userId)
-                        }
-                        authViewModel.signOut()
-                        appViewModel.signOut()
+                        appViewModel.requestWorkspaceExit(
+                            PendingWorkspaceExit(WorkspaceExitReason.SignOut)
+                        )?.let(::executeWorkspaceExit)
                     },
                 )
             }
         }
         if (showAboutDialog) {
+            PlatformBackHandler(enabled = true) { showAboutDialog = false }
             AboutDialog(onDismissRequest = { showAboutDialog = false })
         }
+        if (appState.pendingExit != null) {
+            PlatformBackHandler(enabled = true) { appViewModel.cancelPendingWorkspaceExit() }
+            DiscardChangesDialog(
+                documentPath = appState.activeDocument?.path?.value,
+                onCancel = appViewModel::cancelPendingWorkspaceExit,
+                onDiscard = {
+                    appViewModel.confirmPendingWorkspaceExit()?.let(::executeWorkspaceExit)
+                },
+            )
+        }
     }
+}
+
+@Composable
+private fun DiscardChangesDialog(
+    documentPath: String?,
+    onCancel: () -> Unit,
+    onDiscard: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Discard unsaved changes?") },
+        text = {
+            Text(
+                text = documentPath
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { "“$it” has unsaved changes. Discard them and continue?" }
+                    ?: "The current document has unsaved changes. Discard them and continue?",
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onDiscard) {
+                Text("Discard changes")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 private fun userFacingErrorMessage(

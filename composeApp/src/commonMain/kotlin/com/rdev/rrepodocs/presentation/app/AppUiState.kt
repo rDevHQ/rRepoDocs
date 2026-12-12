@@ -15,6 +15,18 @@ enum class AppMode {
     Workspace,
 }
 
+enum class WorkspaceExitReason {
+    BackToRepositories,
+    SwitchAccount,
+    AddAccount,
+    SignOut,
+}
+
+data class PendingWorkspaceExit(
+    val reason: WorkspaceExitReason,
+    val accountUserId: String? = null,
+)
+
 data class AppUiState(
     val mode: AppMode = AppMode.SignedOut,
     val session: UserSession? = null,
@@ -91,6 +103,11 @@ data class AppUiState(
     val deleteInProgress: Boolean = false,
     val deleteError: String? = null,
     val deleteRequestNonce: Int = 0,
+    val deleteDialogVisible: Boolean = false,
+    val pendingDeleteFilePaths: List<String> = emptyList(),
+    val pendingDeleteTargetLabel: String = "",
+    val pendingDeleteTargetIsFolder: Boolean = false,
+    val pendingExit: PendingWorkspaceExit? = null,
     val shareDialogVisible: Boolean = false,
     val shareExpiryOption: ShareExpiryOption = ShareExpiryOption.ThirtyDays,
     val activeShare: DocumentShare? = null,
