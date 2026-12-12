@@ -2,12 +2,13 @@ package com.rdev.rrepodocs.platform
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
-import com.rdev.rrepodocs.domain.model.UserSession
 
 private const val SessionPrefsFile = "rrepodocs.session.secure"
 private const val SessionKey = "session_json"
+private const val LogTag = "SecureSessionStorage"
 
 internal object AndroidAppContextRegistry {
     var context: Context? = null
@@ -21,77 +22,73 @@ internal fun getRegisteredAndroidAppContext(): Context? {
     return AndroidAppContextRegistry.context
 }
 
-private class AndroidSecureSessionStorage(
-    context: Context,
-) : SecureSessionStorage {
-
-    private val sessionPreferences: SharedPreferences = runCatching {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            SessionPrefsFile,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }.getOrElse {
-        // Fallback keeps persistence available if encrypted preferences cannot initialize.
-        context.getSharedPreferences(SessionPrefsFile, Context.MODE_PRIVATE)
-    }
-    private val serialized = sessionPreferences.getString(SessionKey, null)
-    private val storedAccounts = serialized?.let(::decodeStoredAccounts)
-    private var accounts = (storedAccounts?.accounts ?: serialized?.let(::decodeUserSession)?.let(::listOf).orEmpty())
-        .toMutableList()
-    private var activeUserId = storedAccounts?.activeUserId ?: accounts.firstOrNull()?.userId
-
-    init {
-        if (serialized != null && storedAccounts == null && accounts.isNotEmpty()) persist()
+/**
+ * Keeps the encoded accounts under the legacy [SessionKey] so sessions written by older
+ * builds to the encrypted preferences file keep working.
+ */
+private class EncryptedPreferencesCredentialStore(
+    private val preferences: SharedPreferences,
+) : SessionCredentialStore {
+    override fun read(service: String, account: String): String? {
+        return preferences.getString(SessionKey, null)
     }
 
-    override fun load(): UserSession? = accounts.firstOrNull { it.userId == activeUserId }
-
-    override fun save(session: UserSession) {
-        accounts.removeAll { it.userId == session.userId }
-        accounts.add(session)
-        activeUserId = session.userId
-        persist()
+    override fun write(service: String, account: String, value: String) {
+        check(preferences.edit().putString(SessionKey, value).commit()) {
+            "Could not write the encrypted GitHub session"
+        }
     }
 
-    override fun loadAccounts(): List<UserSession> = accounts.toList()
-
-    override fun setActiveAccount(userId: String): UserSession? {
-        val account = accounts.firstOrNull { it.userId == userId } ?: return null
-        activeUserId = userId
-        persist()
-        return account
+    override fun delete(service: String, account: String) {
+        check(preferences.edit().remove(SessionKey).commit()) {
+            "Could not remove the encrypted GitHub session"
+        }
     }
 
-    override fun removeAccount(userId: String) {
-        accounts.removeAll { it.userId == userId }
-        if (activeUserId == userId) activeUserId = accounts.firstOrNull()?.userId
-        persist()
-    }
-
-    override fun clear() {
-        accounts.clear()
-        activeUserId = null
-        persist()
-    }
-
-    private fun persist() {
-        sessionPreferences.edit()
-            .putString(SessionKey, encodeStoredAccounts(accounts, activeUserId))
-            .apply()
+    companion object {
+        fun create(context: Context): EncryptedPreferencesCredentialStore {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            val preferences = EncryptedSharedPreferences.create(
+                context,
+                SessionPrefsFile,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+            return EncryptedPreferencesCredentialStore(preferences)
+        }
     }
 }
 
 actual fun provideSecureSessionStorage(): SecureSessionStorage {
-    val context = getRegisteredAndroidAppContext()
-    return if (context != null) {
-        AndroidSecureSessionStorage(context)
-    } else {
-        InMemorySecureSessionStorage()
+    val context = getRegisteredAndroidAppContext() ?: return InMemorySecureSessionStorage()
+    return runCatching {
+        CredentialBackedSessionStorage(
+            credentials = EncryptedPreferencesCredentialStore.create(context),
+            onPersistFailure = { error ->
+                Log.w(LogTag, "Could not persist the GitHub session", error)
+            },
+        )
+    }.getOrElse { error ->
+        Log.w(
+            LogTag,
+            "Encrypted session storage unavailable; GitHub sessions will be kept in memory " +
+                "for this run only. Re-authenticate after restart.",
+            error,
+        )
+        // Older builds could have written the token unencrypted to the same preferences
+        // file. Reuse a readable legacy value for this process only, then remove it. An
+        // encrypted file is not readable through plain SharedPreferences, so leave it alone.
+        val legacyPreferences = context.getSharedPreferences(SessionPrefsFile, Context.MODE_PRIVATE)
+        val legacyRaw = runCatching { legacyPreferences.getString(SessionKey, null) }.getOrNull()
+        if (decodeLegacyAccounts(legacyRaw) != null) {
+            inMemorySessionStorageFromLegacy(legacyRaw) {
+                legacyPreferences.edit().remove(SessionKey).commit()
+            }
+        } else {
+            InMemorySecureSessionStorage()
+        }
     }
 }
