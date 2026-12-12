@@ -59,4 +59,61 @@ class MarkdownEditHistoryTest {
 
         assertFalse(history.canUndo)
     }
+
+    @Test
+    fun historyDropsOldestEntriesWhenCapIsReached() {
+        val history = MarkdownEditHistory(maxEntries = 3)
+        var value = TextFieldValue("0")
+        repeat(5) { index ->
+            val next = TextFieldValue("${index + 1}")
+            history.recordChange(value, next)
+            value = next
+        }
+
+        assertEquals("4", history.undo(value)?.also { value = it }?.text)
+        assertEquals("3", history.undo(value)?.also { value = it }?.text)
+        assertEquals("2", history.undo(value)?.also { value = it }?.text)
+        assertEquals(null, history.undo(value))
+        assertFalse(history.canUndo)
+        assertTrue(history.canRedo)
+    }
+
+    @Test
+    fun redoStillWorksAfterCapIsReached() {
+        val history = MarkdownEditHistory(maxEntries = 3)
+        var value = TextFieldValue("0")
+        repeat(5) { index ->
+            val next = TextFieldValue("${index + 1}")
+            history.recordChange(value, next)
+            value = next
+        }
+
+        val latest = value
+        val previous = history.undo(latest)
+        val beforePrevious = history.undo(previous!!)
+
+        assertEquals(previous, history.redo(beforePrevious!!))
+        assertEquals(latest, history.redo(previous))
+        assertFalse(history.canRedo)
+    }
+
+    @Test
+    fun defaultHistoryStopsAtTwoHundredUndoSteps() {
+        val history = MarkdownEditHistory()
+        var value = TextFieldValue("0")
+        repeat(MarkdownEditHistory.MAX_ENTRIES + 5) { index ->
+            val next = TextFieldValue("${index + 1}")
+            history.recordChange(value, next)
+            value = next
+        }
+
+        repeat(MarkdownEditHistory.MAX_ENTRIES) {
+            val previous = history.undo(value)
+            assertTrue(previous != null)
+            value = previous
+        }
+
+        assertEquals(null, history.undo(value))
+        assertFalse(history.canUndo)
+    }
 }

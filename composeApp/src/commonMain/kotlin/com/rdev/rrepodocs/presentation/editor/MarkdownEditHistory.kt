@@ -2,7 +2,19 @@ package com.rdev.rrepodocs.presentation.editor
 
 import androidx.compose.ui.text.input.TextFieldValue
 
-internal class MarkdownEditHistory {
+/**
+ * Undo/redo history for the Markdown editor.
+ *
+ * The history is capped at [MAX_ENTRIES] snapshots. When the cap is reached the oldest snapshot is
+ * dropped so a long editing session cannot grow memory without bound.
+ */
+internal class MarkdownEditHistory(
+    private val maxEntries: Int = MAX_ENTRIES,
+) {
+    init {
+        require(maxEntries > 0) { "maxEntries must be positive" }
+    }
+
     private val undoStack = mutableListOf<TextFieldValue>()
     private val redoStack = mutableListOf<TextFieldValue>()
 
@@ -14,7 +26,7 @@ internal class MarkdownEditHistory {
     fun recordChange(previousValue: TextFieldValue, updatedValue: TextFieldValue) {
         if (previousValue.text == updatedValue.text) return
 
-        undoStack += previousValue
+        pushUndo(previousValue)
         redoStack.clear()
         updateAvailability()
     }
@@ -28,7 +40,7 @@ internal class MarkdownEditHistory {
 
     fun redo(currentValue: TextFieldValue): TextFieldValue? {
         val nextValue = redoStack.removeLastOrNull() ?: return null
-        undoStack += currentValue
+        pushUndo(currentValue)
         updateAvailability()
         return nextValue
     }
@@ -39,8 +51,19 @@ internal class MarkdownEditHistory {
         updateAvailability()
     }
 
+    private fun pushUndo(value: TextFieldValue) {
+        undoStack += value
+        if (undoStack.size > maxEntries) {
+            undoStack.removeAt(0)
+        }
+    }
+
     private fun updateAvailability() {
         canUndo = undoStack.isNotEmpty()
         canRedo = redoStack.isNotEmpty()
+    }
+
+    companion object {
+        const val MAX_ENTRIES = 200
     }
 }
