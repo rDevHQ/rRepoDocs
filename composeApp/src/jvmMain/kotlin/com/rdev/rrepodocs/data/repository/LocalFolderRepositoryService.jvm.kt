@@ -6,32 +6,49 @@ import com.rdev.rrepodocs.domain.model.MarkdownDocument
 import com.rdev.rrepodocs.domain.model.RepoTreeNode
 import com.rdev.rrepodocs.domain.model.RepoTreeNodeKind
 import com.rdev.rrepodocs.domain.model.RepositoryRef
+import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.name
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+internal const val MAX_LOCAL_FOLDER_ENTRIES = 20_000
+
+/**
+ * Directories that are never shown in a local folder tree: version control,
+ * dependency caches, and build output. Hidden directories that are not listed
+ * here (for example ".notes") stay visible.
+ */
+internal val LOCAL_FOLDER_SKIPPED_DIRECTORIES = setOf(
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "build",
+    ".gradle",
+    ".idea",
+    "target",
+    "dist",
+    ".next",
+)
+
+private class LocalFolderEntryLimitException(maxEntries: Int) : IllegalStateException(
+    "This folder has more than $maxEntries items. Open a smaller folder to browse its documents.",
+)
 
 private class DesktopLocalFolderRepositoryService : LocalFolderRepositoryService {
-    override suspend fun loadTree(repository: RepositoryRef): Result<List<RepoTreeNode>> = runCatching {
-        val root = rootFor(repository)
-        Files.walk(root).use { paths ->
-            paths.filter { it != root && !Files.isSymbolicLink(it) }
-                .sorted()
-                .map { path ->
-                    val relative = root.relativize(path).toString().replace('\\', '/')
-                    RepoTreeNode(
-                        path = relative,
-                        name = path.name,
-                        kind = if (path.isDirectory()) RepoTreeNodeKind.Folder else RepoTreeNodeKind.File,
-                        isMarkdownFile = path.isRegularFile() && isMarkdownPath(relative),
-                    )
-                }
-                .toList()
-                .toTree()
+    override suspend fun loadTree(repository: RepositoryRef): Result<List<RepoTreeNode>> = withContext(Dispatchers.IO) {
+        runCatching {
+            scanLocalFolderTree(rootFor(repository))
         }
     }
 
@@ -99,6 +116,58 @@ private class DesktopLocalFolderRepositoryService : LocalFolderRepositoryService
         require(target.startsWith(root)) { "Path must stay inside the selected folder." }
         return target
     }
+}
+
+/**
+ * Scans [root] without following symlinks or descending into [LOCAL_FOLDER_SKIPPED_DIRECTORIES].
+ * Unreadable entries are skipped. Throws when more than [maxEntries] items are found instead of
+ * returning a silently truncated tree.
+ */
+internal fun scanLocalFolderTree(root: Path, maxEntries: Int = MAX_LOCAL_FOLDER_ENTRIES): List<RepoTreeNode> {
+    val nodes = mutableListOf<RepoTreeNode>()
+    var entries = 0
+
+    fun addEntry(node: RepoTreeNode) {
+        entries += 1
+        if (entries > maxEntries) throw LocalFolderEntryLimitException(maxEntries)
+        nodes += node
+    }
+
+    Files.walkFileTree(
+        root,
+        object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(directory: Path, attributes: BasicFileAttributes): FileVisitResult {
+                if (directory != root) {
+                    if (Files.isSymbolicLink(directory) || directory.name in LOCAL_FOLDER_SKIPPED_DIRECTORIES) {
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                    addEntry(nodeFor(root, directory, RepoTreeNodeKind.Folder))
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
+                if (attributes.isRegularFile && !attributes.isSymbolicLink) {
+                    addEntry(nodeFor(root, file, RepoTreeNodeKind.File))
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFileFailed(file: Path, exception: IOException): FileVisitResult = FileVisitResult.CONTINUE
+        },
+    )
+
+    return nodes.sortedBy { it.path }.toTree()
+}
+
+private fun nodeFor(root: Path, path: Path, kind: RepoTreeNodeKind): RepoTreeNode {
+    val relative = root.relativize(path).toString().replace('\\', '/')
+    return RepoTreeNode(
+        path = relative,
+        name = path.name,
+        kind = kind,
+        isMarkdownFile = kind == RepoTreeNodeKind.File && isMarkdownPath(relative),
+    )
 }
 
 private fun List<RepoTreeNode>.toTree(): List<RepoTreeNode> {
