@@ -5,8 +5,10 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
 import kotlinx.cinterop.refTo
 import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
 import platform.CoreFoundation.CFDictionaryRef
 import platform.CoreFoundation.CFTypeRefVar
 import platform.Foundation.NSData
@@ -15,6 +17,8 @@ import platform.Security.SecItemAdd
 import platform.Security.SecItemCopyMatching
 import platform.Security.SecItemDelete
 import platform.Security.errSecSuccess
+import platform.Security.kSecAttrAccessible
+import platform.Security.kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 import platform.Security.kSecAttrAccount
 import platform.Security.kSecAttrService
 import platform.Security.kSecClass
@@ -31,6 +35,12 @@ private class IosSessionStorage : SecureSessionStorage {
     private val storedAccounts = readStoredAccounts()
     private var accounts = storedAccounts.accounts.toMutableList()
     private var activeUserId = storedAccounts.activeUserId
+
+    init {
+        // Re-add items written by older builds so they also get the device-bound
+        // accessibility class, not just sessions saved after this upgrade.
+        if (accounts.isNotEmpty()) persist()
+    }
 
     override fun load(): UserSession? = accounts.firstOrNull { it.userId == activeUserId }
 
@@ -89,7 +99,7 @@ private fun readStoredAccounts(): StoredAccounts {
 @OptIn(ExperimentalForeignApi::class)
 private fun writeKeychainValue(value: String) {
     SecItemAdd(
-        keychainQuery(value = value.toByteArray().toNSData()),
+        keychainQuery(value = value.encodeToByteArray().toNSData()),
         null,
     )
 }
@@ -112,7 +122,11 @@ private fun keychainQuery(
             put(kSecReturnData, true)
             put(kSecMatchLimit, kSecMatchLimitOne)
         }
-        value?.let { put(kSecValueData, it) }
+        value?.let {
+            put(kSecValueData, it)
+            // Device-bound: never sync to iCloud Keychain or restore from a backup.
+            put(kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+        }
     } as CFDictionaryRef
 }
 
