@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    name: app
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install the Android platform used by the app
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | sort | tail -n1)"
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Run shared and JVM tests
+        run: ./gradlew :composeApp:jvmTest --console=plain --stacktrace
+
+      - name: Compile the Android debug app
+        run: ./gradlew :composeApp:assembleDebug --console=plain --stacktrace
+
+      - name: Upload the JVM test report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jvm-test-report
+          path: composeApp/build/reports/tests/jvmTest
+          if-no-files-found: ignore
+          retention-days: 7
+
+  worker:
+    name: share-worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: shareWorker
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10.27.0"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: shareWorker/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check
+        run: pnpm check
+
+      - name: Run tests
+        run: pnpm test
+
+  # Single required status check. The individual app and share-worker jobs
+  # provide detail; this job aggregates them so branch protection only needs
+  # one entry. iOS linking is intentionally excluded until #22 is fixed.
+  verify:
+    name: verify
+    if: always()
+    needs:
+      - app
+      - worker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every job to pass
+        if: needs.app.result != 'success' || needs.worker.result != 'success'
+        run: |
+          echo "app=${{ needs.app.result }} share-worker=${{ needs.worker.result }}"
+          exit 1

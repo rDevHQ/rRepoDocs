@@ -37,6 +37,17 @@ MVP focus:
   ./gradlew build
   ```
 
+## Continuous integration
+
+Pull requests and pushes to `master` run `.github/workflows/ci.yml`. The single
+required status check is **`verify`**. It succeeds only when both jobs pass:
+
+- `app`: `./gradlew :composeApp:jvmTest` and `./gradlew :composeApp:assembleDebug`.
+- `share-worker`: `tsc --noEmit` and the Vitest suite in `shareWorker/`.
+
+The iOS link check is intentionally left out of the required path until the
+Kotlin/Native build is fixed (see #22).
+
 ## Notes
 
 - Kotlin/Native compiler daemon is disabled in `gradle.properties` to avoid an LLVM crash during iOS release linking in this environment.
