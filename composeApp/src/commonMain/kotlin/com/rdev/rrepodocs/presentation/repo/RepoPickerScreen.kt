@@ -51,6 +51,7 @@ fun RepoPickerScreen(
     onRepositorySelected: (RepositoryRef) -> Unit,
     onOpenLocalFolder: () -> Unit,
     onRetry: () -> Unit,
+    onRefresh: () -> Unit,
     onSignOut: () -> Unit,
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -102,7 +103,7 @@ fun RepoPickerScreen(
                     }
                 }
                 TextButton(
-                    onClick = onRetry,
+                    onClick = onRefresh,
                     enabled = !isLoading,
                 ) {
                     Text("Refresh")
@@ -112,12 +113,16 @@ fun RepoPickerScreen(
                 }
             }
 
+            if (errorMessage != null && repositories.isNotEmpty()) {
+                RefreshErrorBanner(errorMessage = errorMessage, onRefresh = onRefresh)
+            }
+
             when {
                 isLoading && repositories.isEmpty() -> {
                     LoadingRepositories()
                 }
 
-                errorMessage != null -> {
+                errorMessage != null && repositories.isEmpty() -> {
                     RepositoryLoadError(errorMessage, onRetry)
                 }
 
@@ -135,6 +140,8 @@ fun RepoPickerScreen(
 
                     Text(
                         text = when {
+                            isLoading && repositories.isNotEmpty() ->
+                                "Refreshing ${repositories.size} repositories…"
                             filteredRepositories.isEmpty() -> "No repositories found"
                             searchQuery.isBlank() -> "${repositories.size} repositories"
                             else -> "${filteredRepositories.size} matching repositories"
@@ -276,6 +283,29 @@ private fun LoadingRepositories() {
         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
         Spacer(Modifier.size(AppThemeTokens.spacing.sm))
         Text("Loading repositories…", style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun RefreshErrorBanner(errorMessage: String, onRefresh: () -> Unit) {
+    OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.outlinedCardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(AppThemeTokens.spacing.md),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Could not refresh repositories. $errorMessage",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            TextButton(onClick = onRefresh) { Text("Retry") }
+        }
     }
 }
 

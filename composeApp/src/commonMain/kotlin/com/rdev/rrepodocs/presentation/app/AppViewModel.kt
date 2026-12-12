@@ -107,6 +107,7 @@ class AppViewModel {
             repositoriesLoading = false,
             repositoriesError = null,
             repositoryLoadNonce = uiState.repositoryLoadNonce + 1,
+            repositoryRefreshNonce = 0,
             pendingExit = null,
             deleteInProgress = false,
             deleteDialogVisible = false,
@@ -185,6 +186,7 @@ class AppViewModel {
             repoTreeError = null,
             repositoriesLoading = false,
             repositoriesError = null,
+            repositoryRefreshNonce = 0,
             pendingExit = null,
             deleteInProgress = false,
             deleteDialogVisible = false,
@@ -224,10 +226,23 @@ class AppViewModel {
         )
     }
 
+    /**
+     * Reloads the repository list without clearing it first. A failed refresh leaves the
+     * existing options visible and only sets [AppUiState.repositoriesError].
+     */
+    fun refreshRepositoryLoad() {
+        if (uiState.repositoriesLoading) return
+        uiState = uiState.copy(
+            repositoriesError = null,
+            repositoryRefreshNonce = uiState.repositoryRefreshNonce + 1,
+        )
+    }
+
     fun selectRepository(repository: RepositoryRef) {
         uiState = uiState.copy(
             mode = AppMode.Workspace,
             selectedRepository = repository,
+            repositoriesLoading = false,
             showNonMarkdownFiles = false,
             repoTreeRoots = emptyList(),
             expandedFolderPaths = emptySet(),
@@ -354,6 +369,8 @@ class AppViewModel {
             deleteError = null,
             deleteRequestPaths = emptyList(),
             deleteRequestCommitMessage = "",
+            repositoriesLoading = false,
+            repositoryRefreshNonce = 0,
             pendingExit = null,
             deleteInProgress = false,
             deleteDialogVisible = false,
