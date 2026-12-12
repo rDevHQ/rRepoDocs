@@ -62,6 +62,7 @@ kotlin {
             implementation(libs.kotlinx.coroutinesSwing)
             implementation(libs.ktor.client.cio)
             implementation(libs.pdfbox)
+            implementation(libs.javakeyring)
         }
     }
 }

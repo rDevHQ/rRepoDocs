@@ -1,62 +1,51 @@
 package com.rdev.rrepodocs.platform
 
-import com.rdev.rrepodocs.domain.model.UserSession
+import com.github.javakeyring.Keyring
+import com.github.javakeyring.PasswordAccessException
 import java.util.prefs.Preferences
 
-private const val SessionNode = "com/rdev/rrepodocs/session"
-private const val SessionKey = "session_json"
+private const val LegacySessionNode = "com/rdev/rrepodocs/session"
+private const val LegacySessionKey = "session_json"
 
-private class DesktopSessionStorage : SecureSessionStorage {
-    private val preferences = Preferences.userRoot().node(SessionNode)
-    private val serialized = preferences.get(SessionKey, null)
-    private val storedAccounts = serialized?.let(::decodeStoredAccounts)
-    private var accounts = (storedAccounts?.accounts ?: serialized?.let(::decodeUserSession)?.let(::listOf).orEmpty())
-        .toMutableList()
-    private var activeUserId = storedAccounts?.activeUserId ?: accounts.firstOrNull()?.userId
-
-    init {
-        if (serialized != null && storedAccounts == null && accounts.isNotEmpty()) persist()
+/**
+ * Desktop credential store backed by the OS keychain (macOS Keychain, Windows Credential
+ * Manager, Linux Secret Service/KWallet).
+ */
+private class KeyringSessionCredentialStore : SessionCredentialStore {
+    override fun read(service: String, account: String): String? {
+        return Keyring.create().use { keyring ->
+            runCatching { keyring.getPassword(service, account) }
+                .getOrElse { error ->
+                    if (error is PasswordAccessException) null else throw error
+                }
+        }
     }
 
-    override fun load(): UserSession? = accounts.firstOrNull { it.userId == activeUserId }
-
-    override fun save(session: UserSession) {
-        accounts.removeAll { it.userId == session.userId }
-        accounts.add(session)
-        activeUserId = session.userId
-        persist()
+    override fun write(service: String, account: String, value: String) {
+        Keyring.create().use { keyring -> keyring.setPassword(service, account, value) }
     }
 
-    override fun loadAccounts(): List<UserSession> = accounts.toList()
-
-    override fun setActiveAccount(userId: String): UserSession? {
-        val account = accounts.firstOrNull { it.userId == userId } ?: return null
-        activeUserId = userId
-        persist()
-        return account
-    }
-
-    override fun removeAccount(userId: String) {
-        accounts.removeAll { it.userId == userId }
-        if (activeUserId == userId) activeUserId = accounts.firstOrNull()?.userId
-        persist()
-    }
-
-    override fun clear() {
-        preferences.remove(SessionKey)
-        accounts.clear()
-        activeUserId = null
-    }
-
-    private fun persist() {
-        if (accounts.isEmpty()) {
-            preferences.remove(SessionKey)
-        } else {
-            preferences.put(SessionKey, encodeStoredAccounts(accounts, activeUserId))
+    override fun delete(service: String, account: String) {
+        Keyring.create().use { keyring ->
+            runCatching { keyring.deletePassword(service, account) }
+                .getOrElse { error ->
+                    if (error is PasswordAccessException) Unit else throw error
+                }
         }
     }
 }
 
 actual fun provideSecureSessionStorage(): SecureSessionStorage {
-    return DesktopSessionStorage()
+    fun legacyPreferences() = Preferences.userRoot().node(LegacySessionNode)
+    return createCredentialSessionStorage(
+        credentials = { KeyringSessionCredentialStore() },
+        legacyRaw = { legacyPreferences().get(LegacySessionKey, null) },
+        clearLegacy = {
+            legacyPreferences().let { preferences ->
+                preferences.remove(LegacySessionKey)
+                preferences.flush()
+            }
+        },
+        onWarning = { message -> System.err.println("rRepoDocs: $message") },
+    )
 }
