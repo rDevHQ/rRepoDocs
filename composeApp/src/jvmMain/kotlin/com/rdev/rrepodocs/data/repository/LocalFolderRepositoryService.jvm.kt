@@ -153,7 +153,12 @@ internal fun scanLocalFolderTree(root: Path, maxEntries: Int = MAX_LOCAL_FOLDER_
                 return FileVisitResult.CONTINUE
             }
 
-            override fun visitFileFailed(file: Path, exception: IOException): FileVisitResult = FileVisitResult.CONTINUE
+            override fun visitFileFailed(file: Path, exception: IOException): FileVisitResult {
+                // A subdirectory we cannot read is skipped, but an unreadable root must not
+                // masquerade as an empty folder.
+                if (file == root) throw exception
+                return FileVisitResult.CONTINUE
+            }
         },
     )
 

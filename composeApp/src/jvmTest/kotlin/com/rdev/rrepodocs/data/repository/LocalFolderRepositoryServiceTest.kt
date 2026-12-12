@@ -133,6 +133,25 @@ class LocalFolderRepositoryServiceTest {
     }
 
     @Test
+    fun `scan fails instead of returning an empty tree when the root cannot be read`() {
+        val posixCheck = Files.createTempDirectory("rrepodocs-posix-check")
+        val supportsPosix = Files.getFileStore(posixCheck).supportsFileAttributeView("posix")
+        deleteRecursively(posixCheck)
+        if (!supportsPosix) return
+        val root = Files.createTempDirectory("rrepodocs-local-unreadable-root-test")
+        try {
+            Files.writeString(root.resolve("hidden.md"), "# Hidden")
+            Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("---------"))
+            if (canList(root)) return
+
+            assertFailsWith<IOException> { scanLocalFolderTree(root) }
+        } finally {
+            Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"))
+            deleteRecursively(root)
+        }
+    }
+
+    @Test
     fun `scan fails with a clear message when the entry cap is reached`() {
         val root = Files.createTempDirectory("rrepodocs-local-cap-test")
         try {
