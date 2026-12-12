@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.rdev.rrepodocs.domain.model.RepositoryRef
 import com.rdev.rrepodocs.presentation.app.AppThemeTokens
+import com.rdev.rrepodocs.presentation.app.supportsLocalFolderPicker
 
 @Composable
 fun RepoPickerScreen(
@@ -94,9 +95,17 @@ fun RepoPickerScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    TextButton(onClick = onOpenLocalFolder) {
-                        Text("Open local folder")
+                    if (supportsLocalFolderPicker) {
+                        TextButton(onClick = onOpenLocalFolder) {
+                            Text("Open local folder")
+                        }
                     }
+                }
+                TextButton(
+                    onClick = onRetry,
+                    enabled = !isLoading,
+                ) {
+                    Text("Refresh")
                 }
                 TextButton(onClick = onSignOut) {
                     Text("Sign out")

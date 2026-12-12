@@ -92,6 +92,7 @@ import com.rdev.rrepodocs.platform.copyTextToClipboard
 import com.rdev.rrepodocs.platform.openExternalUrl
 import com.rdev.rrepodocs.platform.setPreviewScreenAwake
 import com.rdev.rrepodocs.presentation.app.AppThemeTokens
+import com.rdev.rrepodocs.presentation.app.PlatformBackHandler
 import com.rdev.rrepodocs.resources.Res
 import com.rdev.rrepodocs.resources.app_icon
 import com.rdev.rrepodocs.resources.logo
@@ -160,6 +161,12 @@ fun WorkspaceScreen(
     copiedMarkdownPath: String?,
     pasteInProgress: Boolean,
     pasteError: String?,
+    deleteDialogVisible: Boolean,
+    deleteTargetLabel: String,
+    deleteFileCount: Int,
+    deleteTargetIsFolder: Boolean,
+    deleteInProgress: Boolean,
+    deleteError: String?,
     shareDialogVisible: Boolean,
     shareExpiryOption: ShareExpiryOption,
     activeShare: DocumentShare?,
@@ -201,6 +208,8 @@ fun WorkspaceScreen(
     onMoveMarkdownFileToFolder: (String, String) -> Unit,
     onMoveMarkdownFilesToFolder: (List<String>, String) -> Unit,
     onDeleteExplorerPaths: (List<String>) -> Unit,
+    onConfirmDeleteExplorerPaths: () -> Unit,
+    onDismissDeleteDialog: () -> Unit,
     onCopyMarkdownFile: (String?) -> Unit,
     onPasteMarkdownFile: (String?) -> Unit,
     onStartShareDocument: () -> Unit,
@@ -222,6 +231,21 @@ fun WorkspaceScreen(
     onSignOut: () -> Unit,
 ) {
     var sourceNavigation by remember { mutableStateOf<EditorSourceNavigation?>(null) }
+
+    PlatformBackHandler(enabled = true) {
+        when {
+            deleteDialogVisible -> onDismissDeleteDialog()
+            sharedLinksDialogVisible -> onDismissSharedLinksDialog()
+            shareDialogVisible -> onDismissShareDialog()
+            moveDialogVisible -> onDismissMoveDocumentDialog()
+            renameDialogVisible -> onDismissRenameDocumentDialog()
+            createFolderDialogVisible -> onDismissCreateFolderDialog()
+            createDialogVisible -> onDismissCreateDocumentDialog()
+            pendingDocumentPath != null -> onKeepEditingCurrent()
+            else -> onBackToRepositories()
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -457,6 +481,18 @@ fun WorkspaceScreen(
                 onRetry = onRetrySharedLinks,
                 onRevoke = onRevokeSharedLink,
                 onDismiss = onDismissSharedLinksDialog,
+            )
+        }
+
+        if (deleteDialogVisible) {
+            DeleteExplorerPathsDialog(
+                targetLabel = deleteTargetLabel,
+                fileCount = deleteFileCount,
+                targetIsFolder = deleteTargetIsFolder,
+                isDeleting = deleteInProgress,
+                errorMessage = deleteError,
+                onConfirm = onConfirmDeleteExplorerPaths,
+                onDismiss = onDismissDeleteDialog,
             )
         }
     }
@@ -1779,6 +1815,86 @@ private fun repositoryFolderPaths(roots: List<RepoTreeNode>): List<String> {
 
     walk(roots)
     return folderPaths.sortedBy { it.lowercase() }
+}
+
+@Composable
+private fun DeleteExplorerPathsDialog(
+    targetLabel: String,
+    fileCount: Int,
+    targetIsFolder: Boolean,
+    isDeleting: Boolean,
+    errorMessage: String?,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val fileCountText = "$fileCount file${if (fileCount == 1) "" else "s"}"
+    val title = when {
+        targetIsFolder -> "Delete folder?"
+        fileCount > 1 -> "Delete items?"
+        else -> "Delete file?"
+    }
+    val body = when {
+        targetIsFolder -> "“$targetLabel” contains $fileCountText. Deleting it removes every file inside."
+        fileCount > 1 -> "This deletes $fileCountText from the selected items."
+        else -> "“$targetLabel” will be deleted from the repository."
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isDeleting) {
+                onDismiss()
+            }
+        },
+        title = { Text(title) },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(AppThemeTokens.spacing.sm),
+            ) {
+                Text(
+                    text = body,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    text = if (fileCount == 0) {
+                        "There are no files to delete."
+                    } else {
+                        "This cannot be undone."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                enabled = !isDeleting && fileCount > 0,
+            ) {
+                Text(
+                    when {
+                        isDeleting -> "Deleting..."
+                        errorMessage != null -> "Retry delete"
+                        else -> "Delete"
+                    }
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isDeleting,
+            ) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable
