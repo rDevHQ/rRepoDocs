@@ -131,4 +131,5 @@ data class AppUiState(
     val repositoriesLoading: Boolean = false,
     val repositoriesError: String? = null,
     val repositoryLoadNonce: Int = 0,
+    val repositoryRefreshNonce: Int = 0,
 )

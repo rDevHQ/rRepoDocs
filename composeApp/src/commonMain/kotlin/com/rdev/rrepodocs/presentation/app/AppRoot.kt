@@ -339,6 +339,31 @@ fun AppRoot() {
         )
     }
 
+    LaunchedEffect(appState.mode, appState.session?.accessToken, appState.repositoryRefreshNonce) {
+        val session = appState.session
+        if (appState.mode != AppMode.RepositorySelection || session == null) {
+            return@LaunchedEffect
+        }
+        if (appState.repositoryRefreshNonce == 0 || appState.repositoriesLoading) {
+            return@LaunchedEffect
+        }
+
+        appViewModel.beginRepositoryLoad()
+        val repositoriesResult = loadRepositoriesUseCase(session)
+        repositoriesResult.fold(
+            onSuccess = appViewModel::onRepositoriesLoaded,
+            onFailure = { error ->
+                // Keep the previously loaded list; the picker shows this as a banner.
+                appViewModel.onRepositoriesLoadFailed(
+                    userFacingErrorMessage(
+                        error = error,
+                        fallback = "Unable to refresh repositories right now.",
+                    )
+                )
+            },
+        )
+    }
+
     LaunchedEffect(
         appState.mode,
         appState.session?.accessToken,
@@ -1004,6 +1029,7 @@ fun AppRoot() {
                         DesktopMenuBridge.onOpenLocalFolder?.invoke()
                     },
                     onRetry = appViewModel::retryRepositoryLoad,
+                    onRefresh = appViewModel::refreshRepositoryLoad,
                     onSignOut = {
                         authViewModel.loadAccounts().forEach { account ->
                             workspacePreferencesStorage.clearLastRepositoryFullName(account.userId)
